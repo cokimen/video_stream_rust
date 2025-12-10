@@ -1,5 +1,6 @@
 mod http_stream_server;
 mod rtsp_stream_server;
+mod chunk_processor;
 
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;

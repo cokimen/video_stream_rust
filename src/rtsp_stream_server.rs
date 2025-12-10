@@ -8,6 +8,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 
+use crate::chunk_processor::{ChunkProcessor, ChunkConfig};
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// RTSP Session state
@@ -16,6 +18,7 @@ struct RtspSession {
     video_setup: Option<TrackSetup>,
     audio_setup: Option<TrackSetup>,
     is_playing: bool,
+    seek_time: f64,  // Seek position in seconds
 }
 
 /// Track setup information
@@ -59,13 +62,14 @@ pub struct RtspServerState {
     audio_info: Option<AudioTrackInfo>,
     sessions: Arc<Mutex<HashMap<String, RtspSession>>>,
     base_rtp_port: u16,
+    chunk_processor: Arc<ChunkProcessor>,
 }
 
 pub async fn start_rtsp_server(
     file_path: PathBuf,
     host: String,
     port: u16,
-    _chunk_size: usize,
+    chunk_size: usize,
 ) -> Result<(), BoxError> {
     // Validate the file exists and get its metadata
     let metadata = tokio::fs::metadata(&file_path).await.map_err(|e| {
@@ -102,12 +106,23 @@ pub async fn start_rtsp_server(
         return Err("No video or audio track found in MP4 file".into());
     }
 
+    // Initialize chunk processor for efficient file reading
+    let chunk_config = ChunkConfig {
+        chunk_size: chunk_size * 1024, // Convert KB to bytes
+        buffer_ahead: 3,
+        max_cache_size: 10,
+        cache_dir: Some(PathBuf::from("chunk_cache")), // Enable disk caching
+    };
+    let chunk_processor = ChunkProcessor::new(file_path.clone(), chunk_config).await?;
+    let chunk_processor = Arc::new(chunk_processor);
+
     println!("═══════════════════════════════════════════════════════════");
     println!("  RTSP Streaming Server");
     println!("═══════════════════════════════════════════════════════════");
     println!("  File:       {}", file_path.display());
     println!("  Size:       {} bytes ({:.2} MB)", file_size, file_size as f64 / 1_048_576.0);
     println!("  Protocol:   RTSP/RTP over UDP");
+    println!("  Chunk Size: {} KB", chunk_size);
     println!("═══════════════════════════════════════════════════════════");
 
     let state = Arc::new(RtspServerState {
@@ -117,6 +132,7 @@ pub async fn start_rtsp_server(
         audio_info,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         base_rtp_port: 5004,
+        chunk_processor,
     });
 
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
@@ -413,6 +429,7 @@ async fn handle_setup(
         video_setup: None,
         audio_setup: None,
         is_playing: false,
+        seek_time: 0.0,
     });
 
     // Allocate RTP ports (video: 5004-5005, audio: 5006-5007)
@@ -466,20 +483,28 @@ async fn handle_play(
 ) -> Result<String, BoxError> {
     let session_id = extract_header(headers, "Session").unwrap_or("");
 
-    // Mark session as playing
+    // Parse Range header (e.g., "Range: npt=30.5-")
+    let seek_time = if let Some(range_str) = extract_header(headers, "Range") {
+        parse_range_time(range_str)
+    } else {
+        0.0
+    };
+
+    // Mark session as playing and set seek time
     if let Some(session) = state.sessions.lock().await.get_mut(session_id) {
         session.is_playing = true;
-        println!("  → Starting playback for session: {}", session_id);
+        session.seek_time = seek_time;
+        println!("  → Starting playback for session: {} at {:.2}s", session_id, seek_time);
     }
 
     let response = format!(
         "RTSP/1.0 200 OK\r\n\
          CSeq: {}\r\n\
          Session: {}\r\n\
-         Range: npt=0.000-\r\n\
+         Range: npt={:.3}-\r\n\
          RTP-Info: url=trackID=0;seq=0;rtptime=0,url=trackID=1;seq=0;rtptime=0\r\n\
          \r\n",
-        cseq, session_id
+        cseq, session_id, seek_time
     );
 
     Ok(response)
@@ -534,12 +559,12 @@ async fn stream_media(state: Arc<RtspServerState>, session_id: String) {
 }
 
 async fn stream_video(state: Arc<RtspServerState>, session_id: String) {
-    // Get video RTP socket
-    let rtp_socket = {
+    // Get video RTP socket and seek time
+    let (rtp_socket, seek_time) = {
         let sessions = state.sessions.lock().await;
         match sessions.get(&session_id) {
             Some(s) => match &s.video_setup {
-                Some(setup) => setup.rtp_socket.clone(),
+                Some(setup) => (setup.rtp_socket.clone(), s.seek_time),
                 None => return,
             },
             None => return,
@@ -572,7 +597,22 @@ async fn stream_video(state: Arc<RtspServerState>, session_id: String) {
     let mut timestamp: u32 = 0;
     let sample_count = mp4_reader.sample_count(track_id).unwrap_or(0);
 
-    for sample_id in 1..=sample_count {
+    // Find starting sample based on seek_time
+    let start_sample = find_sample_at_time(&mut mp4_reader, track_id, seek_time, video_info.timescale);
+    if seek_time > 0.0 {
+        println!("  → Seeking video to {:.2}s (sample {})", seek_time, start_sample);
+    }
+
+    // Preload chunks for the first batch of samples
+    preload_chunks_for_samples(&state.chunk_processor, &mut mp4_reader, track_id, start_sample, 10).await;
+
+    // Calculate timestamp offset for seek
+    if let Ok(Some(sample)) = mp4_reader.read_sample(track_id, start_sample) {
+        let elapsed_time = (sample.start_time as u64 * 90000 / video_info.timescale as u64) as u32;
+        timestamp = elapsed_time;
+    }
+
+    for sample_id in start_sample..=sample_count {
         // Check if still playing
         {
             let sessions = state.sessions.lock().await;
@@ -583,6 +623,21 @@ async fn stream_video(state: Arc<RtspServerState>, session_id: String) {
             } else {
                 break;
             }
+        }
+
+        // Preload chunks every 10 video samples for smoother streaming
+        if (sample_id - start_sample) % 10 == 0 && sample_id < sample_count {
+            let next_sample = sample_id + 1;
+            let chunk_proc = state.chunk_processor.clone();
+            tokio::spawn(async move {
+                // Preload next 3 chunks asynchronously
+                for i in 0..3 {
+                    let chunk_idx = chunk_proc.chunk_index_for_offset(next_sample as u64 * 1024) + i;
+                    if chunk_idx < chunk_proc.total_chunks() {
+                        let _ = chunk_proc.load_chunk(chunk_idx).await;
+                    }
+                }
+            });
         }
 
         let sample = match mp4_reader.read_sample(track_id, sample_id) {
@@ -613,12 +668,12 @@ async fn stream_video(state: Arc<RtspServerState>, session_id: String) {
 }
 
 async fn stream_audio(state: Arc<RtspServerState>, session_id: String) {
-    // Get audio RTP socket
-    let rtp_socket = {
+    // Get audio RTP socket and seek time
+    let (rtp_socket, seek_time) = {
         let sessions = state.sessions.lock().await;
         match sessions.get(&session_id) {
             Some(s) => match &s.audio_setup {
-                Some(setup) => setup.rtp_socket.clone(),
+                Some(setup) => (setup.rtp_socket.clone(), s.seek_time),
                 None => return,
             },
             None => return,
@@ -651,7 +706,22 @@ async fn stream_audio(state: Arc<RtspServerState>, session_id: String) {
     let mut timestamp: u32 = 0;
     let sample_count = mp4_reader.sample_count(track_id).unwrap_or(0);
 
-    for sample_id in 1..=sample_count {
+    // Find starting sample based on seek_time
+    let start_sample = find_sample_at_time(&mut mp4_reader, track_id, seek_time, audio_info.timescale);
+    if seek_time > 0.0 {
+        println!("  → Seeking audio to {:.2}s (sample {})", seek_time, start_sample);
+    }
+
+    // Preload chunks for the first batch of audio samples
+    preload_chunks_for_samples(&state.chunk_processor, &mut mp4_reader, track_id, start_sample, 10).await;
+
+    // Calculate timestamp offset for seek
+    if let Ok(Some(sample)) = mp4_reader.read_sample(track_id, start_sample) {
+        let elapsed_time = (sample.start_time as u64 * audio_info.sample_rate as u64 / audio_info.timescale as u64) as u32;
+        timestamp = elapsed_time;
+    }
+
+    for sample_id in start_sample..=sample_count {
         // Check if still playing
         {
             let sessions = state.sessions.lock().await;
@@ -864,4 +934,78 @@ fn generate_random_u32() -> u32 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .subsec_nanos()
+}
+
+/// Parse RTSP Range header (e.g., "npt=30.5-" or "npt=0.000-")
+fn parse_range_time(range_str: &str) -> f64 {
+    // Format: "npt=30.5-" or "npt=0.000-40.0"
+    if let Some(npt_part) = range_str.strip_prefix("npt=") {
+        // Extract start time
+        if let Some(dash_pos) = npt_part.find('-') {
+            let start_str = &npt_part[..dash_pos];
+            return start_str.parse().unwrap_or(0.0);
+        }
+    }
+    0.0
+}
+
+/// Preload chunks for a range of samples to optimize streaming
+async fn preload_chunks_for_samples(
+    chunk_processor: &Arc<ChunkProcessor>,
+    _mp4_reader: &mut mp4::Mp4Reader<BufReader<StdFile>>,
+    _track_id: u32,
+    _start_sample: u32,
+    count: u32,
+) {
+    // Preload next chunks based on file size and current position
+    // This is a simplified approach - we preload chunks sequentially
+    let total_chunks = chunk_processor.total_chunks();
+    let chunks_to_preload = (count as usize).min(5);
+
+    for i in 0..chunks_to_preload {
+        if i < total_chunks {
+            let processor = chunk_processor.clone();
+            tokio::spawn(async move {
+                let _ = processor.load_chunk(i).await;
+            });
+        }
+    }
+}
+
+/// Find the sample closest to the given time (in seconds)
+fn find_sample_at_time(mp4_reader: &mut mp4::Mp4Reader<BufReader<StdFile>>, track_id: u32, seek_time: f64, timescale: u32) -> u32 {
+    if seek_time <= 0.0 {
+        return 1; // Start from beginning
+    }
+
+    let sample_count = mp4_reader.sample_count(track_id).unwrap_or(0);
+
+    // Binary search for the sample at the requested time
+    let target_timestamp = (seek_time * timescale as f64) as u64;
+
+    // Linear search (could be optimized with binary search)
+    for sample_id in 1..=sample_count {
+        if let Ok(Some(sample)) = mp4_reader.read_sample(track_id, sample_id) {
+            let sample_time = sample.start_time;
+            if sample_time >= target_timestamp {
+                // For video, try to find previous keyframe
+                return find_previous_keyframe(mp4_reader, track_id, sample_id);
+            }
+        }
+    }
+
+    1 // Default to first sample if not found
+}
+
+/// Find the nearest keyframe before or at the given sample
+fn find_previous_keyframe(mp4_reader: &mut mp4::Mp4Reader<BufReader<StdFile>>, track_id: u32, sample_id: u32) -> u32 {
+    // Search backwards for a keyframe
+    for id in (1..=sample_id).rev() {
+        if let Ok(Some(sample)) = mp4_reader.read_sample(track_id, id) {
+            if sample.is_sync {
+                return id;
+            }
+        }
+    }
+    1 // Default to first sample
 }
