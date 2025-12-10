@@ -13,12 +13,18 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// RTSP Session state
 struct RtspSession {
     session_id: String,
+    video_setup: Option<TrackSetup>,
+    audio_setup: Option<TrackSetup>,
+    is_playing: bool,
+}
+
+/// Track setup information
+struct TrackSetup {
     client_rtp_port: u16,
     client_rtcp_port: u16,
     server_rtp_port: u16,
     server_rtcp_port: u16,
     rtp_socket: Arc<UdpSocket>,
-    is_playing: bool,
 }
 
 /// Video track information extracted from MP4
@@ -34,11 +40,23 @@ struct VideoTrackInfo {
     profile_level_id: String,
 }
 
+/// Audio track information extracted from MP4
+#[derive(Clone)]
+struct AudioTrackInfo {
+    track_id: u32,
+    timescale: u32,
+    duration: u64,
+    channels: u16,
+    sample_rate: u32,
+    audio_specific_config: Vec<u8>,  // AAC configuration
+}
+
 /// Server state
 pub struct RtspServerState {
     file_path: PathBuf,
     file_size: u64,
     video_info: Option<VideoTrackInfo>,
+    audio_info: Option<AudioTrackInfo>,
     sessions: Arc<Mutex<HashMap<String, RtspSession>>>,
     base_rtp_port: u16,
 }
@@ -60,9 +78,9 @@ pub async fn start_rtsp_server(
 
     let file_size = metadata.len();
 
-    // Parse MP4 to extract video track information
+    // Parse MP4 to extract track information
     println!("Parsing MP4 file...");
-    let video_info = parse_mp4_video_track(&file_path)?;
+    let (video_info, audio_info) = parse_mp4_tracks(&file_path)?;
 
     if let Some(ref info) = video_info {
         println!("Video track found:");
@@ -70,10 +88,18 @@ pub async fn start_rtsp_server(
         println!("  Timescale:  {}", info.timescale);
         println!("  Duration:   {:.2}s", info.duration as f64 / info.timescale as f64);
         println!("  Profile:    {}", info.profile_level_id);
-        println!("  SPS size:   {} bytes", info.sps.len());
-        println!("  PPS size:   {} bytes", info.pps.len());
-    } else {
-        return Err("No video track found in MP4 file".into());
+    }
+
+    if let Some(ref info) = audio_info {
+        println!("Audio track found:");
+        println!("  Channels:     {}", info.channels);
+        println!("  Sample Rate:  {} Hz", info.sample_rate);
+        println!("  Timescale:    {}", info.timescale);
+        println!("  Duration:     {:.2}s", info.duration as f64 / info.timescale as f64);
+    }
+
+    if video_info.is_none() && audio_info.is_none() {
+        return Err("No video or audio track found in MP4 file".into());
     }
 
     println!("═══════════════════════════════════════════════════════════");
@@ -88,6 +114,7 @@ pub async fn start_rtsp_server(
         file_path: file_path.canonicalize()?,
         file_size,
         video_info,
+        audio_info,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         base_rtp_port: 5004,
     });
@@ -116,68 +143,109 @@ pub async fn start_rtsp_server(
     }
 }
 
-/// Parse MP4 file to extract video track information
-fn parse_mp4_video_track(path: &PathBuf) -> Result<Option<VideoTrackInfo>, BoxError> {
+/// Parse MP4 file to extract video and audio track information
+fn parse_mp4_tracks(path: &PathBuf) -> Result<(Option<VideoTrackInfo>, Option<AudioTrackInfo>), BoxError> {
     let file = StdFile::open(path)?;
     let size = file.metadata()?.len();
     let reader = BufReader::new(file);
 
     let mp4 = mp4::Mp4Reader::read_header(reader, size)?;
 
-    // Find video track
+    let mut video_info = None;
+    let mut audio_info = None;
+
+    // Find video and audio tracks
     for track_id in 1..=mp4.tracks().len() {
-        let track = mp4.tracks().get(&(track_id as u32));
-        if track.is_none() {
-            continue;
-        }
-        let track = track.unwrap();
+        let track = match mp4.tracks().get(&(track_id as u32)) {
+            Some(t) => t,
+            None => continue,
+        };
 
-        if track.track_type()? == mp4::TrackType::Video {
-            // Extract video parameters
-            let width = track.width();
-            let height = track.height();
-            let timescale = track.timescale();
-            let duration = track.duration();
+        match track.track_type()? {
+            mp4::TrackType::Video => {
+                let width = track.width();
+                let height = track.height();
+                let timescale = track.timescale();
+                let duration = track.duration();
 
-            // Extract H.264 codec configuration (avcC)
-            if let Some(avc1) = &track.trak.mdia.minf.stbl.stsd.avc1 {
-                let avcc = &avc1.avcc;
+                // Extract H.264 codec configuration (avcC)
+                if let Some(avc1) = &track.trak.mdia.minf.stbl.stsd.avc1 {
+                    let avcc = &avc1.avcc;
 
-                // Extract SPS and PPS
-                let mut sps = Vec::new();
-                let mut pps = Vec::new();
+                    let mut sps = Vec::new();
+                    let mut pps = Vec::new();
 
-                if !avcc.sequence_parameter_sets.is_empty() {
-                    sps = avcc.sequence_parameter_sets[0].bytes.clone();
+                    if !avcc.sequence_parameter_sets.is_empty() {
+                        sps = avcc.sequence_parameter_sets[0].bytes.clone();
+                    }
+
+                    if !avcc.picture_parameter_sets.is_empty() {
+                        pps = avcc.picture_parameter_sets[0].bytes.clone();
+                    }
+
+                    let profile_level_id = format!(
+                        "{:02X}{:02X}{:02X}",
+                        avcc.avc_profile_indication,
+                        avcc.profile_compatibility,
+                        avcc.avc_level_indication
+                    );
+
+                    video_info = Some(VideoTrackInfo {
+                        track_id: track_id as u32,
+                        timescale,
+                        duration: duration.as_secs(),
+                        width,
+                        height,
+                        sps,
+                        pps,
+                        profile_level_id,
+                    });
                 }
+            }
+            mp4::TrackType::Audio => {
+                let timescale = track.timescale();
+                let duration = track.duration();
 
-                if !avcc.picture_parameter_sets.is_empty() {
-                    pps = avcc.picture_parameter_sets[0].bytes.clone();
+                // Extract AAC configuration
+                if let Some(mp4a) = &track.trak.mdia.minf.stbl.stsd.mp4a {
+                    let channels = mp4a.channelcount;
+                    let sample_rate = mp4a.samplerate.value() as u32;
+
+                    // Build AudioSpecificConfig from esds parameters
+                    let mut audio_specific_config = Vec::new();
+                    if let Some(esds) = &mp4a.esds {
+                        // AudioSpecificConfig format:
+                        // 5 bits: audioObjectType (profile + 1)
+                        // 4 bits: samplingFrequencyIndex
+                        // 4 bits: channelConfiguration
+                        let audio_object_type = esds.es_desc.dec_config.dec_specific.profile + 1;
+                        let freq_index = esds.es_desc.dec_config.dec_specific.freq_index;
+                        let chan_conf = esds.es_desc.dec_config.dec_specific.chan_conf;
+
+                        // Pack into 2 bytes
+                        let byte1 = (audio_object_type << 3) | ((freq_index >> 1) & 0x07);
+                        let byte2 = ((freq_index & 0x01) << 7) | (chan_conf << 3);
+
+                        audio_specific_config = vec![byte1, byte2];
+                    }
+
+                    audio_info = Some(AudioTrackInfo {
+                        track_id: track_id as u32,
+                        timescale,
+                        duration: duration.as_secs(),
+                        channels,
+                        sample_rate,
+                        audio_specific_config,
+                    });
                 }
-
-                // Create profile-level-id from AVC config
-                let profile_level_id = format!(
-                    "{:02X}{:02X}{:02X}",
-                    avcc.avc_profile_indication,
-                    avcc.profile_compatibility,
-                    avcc.avc_level_indication
-                );
-
-                return Ok(Some(VideoTrackInfo {
-                    track_id: track_id as u32,
-                    timescale,
-                    duration: duration.as_secs(),
-                    width,
-                    height,
-                    sps,
-                    pps,
-                    profile_level_id,
-                }));
+            }
+            _ => {
+                // Ignore subtitle and other track types
             }
         }
     }
 
-    Ok(None)
+    Ok((video_info, audio_info))
 }
 
 async fn handle_rtsp_connection(
@@ -200,7 +268,6 @@ async fn handle_rtsp_connection(
             break; // Connection closed
         }
 
-        // Parse RTSP request (simplified)
         let request_line = buffer.trim().to_string();
         if request_line.is_empty() {
             continue;
@@ -226,13 +293,14 @@ async fn handle_rtsp_connection(
         }
 
         let method = parts[0];
+        let url = parts[1];
         let cseq = extract_header(&headers, "CSeq").unwrap_or("0");
 
         // Handle different RTSP methods
         let response = match method {
             "OPTIONS" => handle_options(cseq),
             "DESCRIBE" => handle_describe(cseq, &state).await?,
-            "SETUP" => handle_setup(cseq, &headers, &state, remote_addr).await?,
+            "SETUP" => handle_setup(cseq, url, &headers, &state, remote_addr).await?,
             "PLAY" => handle_play(cseq, &headers, &state).await?,
             "TEARDOWN" => handle_teardown(cseq, &headers, &state).await?,
             _ => format!(
@@ -248,7 +316,7 @@ async fn handle_rtsp_connection(
         if method == "PLAY" {
             let session_id = extract_header(&headers, "Session");
             if let Some(sid) = session_id {
-                tokio::spawn(stream_rtp_h264(state.clone(), sid.to_string()));
+                tokio::spawn(stream_media(state.clone(), sid.to_string()));
             }
         }
     }
@@ -268,26 +336,43 @@ fn handle_options(cseq: &str) -> String {
 }
 
 async fn handle_describe(cseq: &str, state: &Arc<RtspServerState>) -> Result<String, BoxError> {
-    let video_info = state.video_info.as_ref().ok_or("No video track")?;
-
-    // Encode SPS and PPS as base64 for SDP
-    let sps_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &video_info.sps);
-    let pps_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &video_info.pps);
-
-    // Create SDP with actual codec parameters
-    let sdp = format!(
+    let mut sdp = String::from(
         "v=0\r\n\
          o=- 0 0 IN IP4 127.0.0.1\r\n\
-         s=MP4 H.264 Stream\r\n\
-         t=0 0\r\n\
-         m=video 0 RTP/AVP 96\r\n\
-         a=rtpmap:96 H264/90000\r\n\
-         a=fmtp:96 packetization-mode=1;profile-level-id={};sprop-parameter-sets={},{}\r\n\
-         a=control:track1\r\n",
-        video_info.profile_level_id,
-        sps_base64,
-        pps_base64
+         s=MP4 Stream\r\n\
+         t=0 0\r\n"
     );
+
+    // Add video media description
+    if let Some(ref video_info) = state.video_info {
+        let sps_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &video_info.sps);
+        let pps_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &video_info.pps);
+
+        sdp.push_str(&format!(
+            "m=video 0 RTP/AVP 96\r\n\
+             a=rtpmap:96 H264/90000\r\n\
+             a=fmtp:96 packetization-mode=1;profile-level-id={};sprop-parameter-sets={},{}\r\n\
+             a=control:trackID=0\r\n",
+            video_info.profile_level_id,
+            sps_base64,
+            pps_base64
+        ));
+    }
+
+    // Add audio media description
+    if let Some(ref audio_info) = state.audio_info {
+        let config_base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &audio_info.audio_specific_config);
+
+        sdp.push_str(&format!(
+            "m=audio 0 RTP/AVP 97\r\n\
+             a=rtpmap:97 MPEG4-GENERIC/{}/{}\r\n\
+             a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config={}\r\n\
+             a=control:trackID=1\r\n",
+            audio_info.sample_rate,
+            audio_info.channels,
+            config_base64
+        ));
+    }
 
     let response = format!(
         "RTSP/1.0 200 OK\r\n\
@@ -306,41 +391,56 @@ async fn handle_describe(cseq: &str, state: &Arc<RtspServerState>) -> Result<Str
 
 async fn handle_setup(
     cseq: &str,
+    url: &str,
     headers: &[String],
     state: &Arc<RtspServerState>,
     client_addr: SocketAddr,
 ) -> Result<String, BoxError> {
-    // Extract Transport header
     let transport = extract_header(headers, "Transport").unwrap_or("");
-
-    // Parse client RTP/RTCP ports
     let (client_rtp_port, client_rtcp_port) = parse_client_ports(transport);
 
-    // Allocate server RTP/RTCP ports
-    let server_rtp_port = state.base_rtp_port;
-    let server_rtcp_port = state.base_rtp_port + 1;
+    // Determine if this is video or audio track based on URL
+    let is_video = url.contains("trackID=0");
+    let is_audio = url.contains("trackID=1");
 
-    // Create UDP socket for RTP
+    // Get or create session
+    let session_header = extract_header(headers, "Session");
+    let session_id = session_header.unwrap_or(&format!("{:08x}", generate_random_u32())).to_string();
+
+    let mut sessions = state.sessions.lock().await;
+    let session = sessions.entry(session_id.clone()).or_insert_with(|| RtspSession {
+        session_id: session_id.clone(),
+        video_setup: None,
+        audio_setup: None,
+        is_playing: false,
+    });
+
+    // Allocate RTP ports (video: 5004-5005, audio: 5006-5007)
+    let (server_rtp_port, server_rtcp_port) = if is_video {
+        (state.base_rtp_port, state.base_rtp_port + 1)
+    } else {
+        (state.base_rtp_port + 2, state.base_rtp_port + 3)
+    };
+
+    // Create UDP socket
     let rtp_socket = UdpSocket::bind(format!("0.0.0.0:{}", server_rtp_port)).await?;
     rtp_socket.connect(format!("{}:{}", client_addr.ip(), client_rtp_port)).await?;
 
-    println!("  → RTP: localhost:{} -> {}:{}", server_rtp_port, client_addr.ip(), client_rtp_port);
-
-    // Generate session ID
-    let session_id = format!("{:08x}", generate_random_u32());
-
-    // Store session
-    let session = RtspSession {
-        session_id: session_id.clone(),
+    let track_setup = TrackSetup {
         client_rtp_port,
         client_rtcp_port,
         server_rtp_port,
         server_rtcp_port,
         rtp_socket: Arc::new(rtp_socket),
-        is_playing: false,
     };
 
-    state.sessions.lock().await.insert(session_id.clone(), session);
+    if is_video {
+        session.video_setup = Some(track_setup);
+        println!("  → Video RTP: localhost:{} -> {}:{}", server_rtp_port, client_addr.ip(), client_rtp_port);
+    } else if is_audio {
+        session.audio_setup = Some(track_setup);
+        println!("  → Audio RTP: localhost:{} -> {}:{}", server_rtp_port, client_addr.ip(), client_rtp_port);
+    }
 
     let response = format!(
         "RTSP/1.0 200 OK\r\n\
@@ -377,7 +477,7 @@ async fn handle_play(
          CSeq: {}\r\n\
          Session: {}\r\n\
          Range: npt=0.000-\r\n\
-         RTP-Info: url=track1;seq=0;rtptime=0\r\n\
+         RTP-Info: url=trackID=0;seq=0;rtptime=0,url=trackID=1;seq=0;rtptime=0\r\n\
          \r\n",
         cseq, session_id
     );
@@ -392,7 +492,6 @@ async fn handle_teardown(
 ) -> Result<String, BoxError> {
     let session_id = extract_header(headers, "Session").unwrap_or("");
 
-    // Remove session
     state.sessions.lock().await.remove(session_id);
     println!("  → Session terminated: {}", session_id);
 
@@ -407,21 +506,47 @@ async fn handle_teardown(
     Ok(response)
 }
 
-/// Stream H.264 video using proper RTP packetization
-async fn stream_rtp_h264(state: Arc<RtspServerState>, session_id: String) {
-    println!("  → RTP streaming started for session: {}", session_id);
+/// Stream both video and audio
+async fn stream_media(state: Arc<RtspServerState>, session_id: String) {
+    println!("  → Media streaming started for session: {}", session_id);
 
-    // Get session
+    // Spawn separate tasks for video and audio
+    let video_state = state.clone();
+    let video_session_id = session_id.clone();
+    let video_handle = tokio::spawn(async move {
+        if video_state.video_info.is_some() {
+            stream_video(video_state, video_session_id).await;
+        }
+    });
+
+    let audio_state = state.clone();
+    let audio_session_id = session_id.clone();
+    let audio_handle = tokio::spawn(async move {
+        if audio_state.audio_info.is_some() {
+            stream_audio(audio_state, audio_session_id).await;
+        }
+    });
+
+    // Wait for both to complete
+    let _ = tokio::join!(video_handle, audio_handle);
+
+    println!("  → Media streaming ended for session: {}", session_id);
+}
+
+async fn stream_video(state: Arc<RtspServerState>, session_id: String) {
+    // Get video RTP socket
     let rtp_socket = {
         let sessions = state.sessions.lock().await;
-        if let Some(s) = sessions.get(&session_id) {
-            s.rtp_socket.clone()
-        } else {
-            return;
+        match sessions.get(&session_id) {
+            Some(s) => match &s.video_setup {
+                Some(setup) => setup.rtp_socket.clone(),
+                None => return,
+            },
+            None => return,
         }
     };
 
-    // Open MP4 file and read video samples
+    // Open MP4 and stream video samples
     let file = match StdFile::open(&state.file_path) {
         Ok(f) => f,
         Err(e) => {
@@ -430,14 +555,7 @@ async fn stream_rtp_h264(state: Arc<RtspServerState>, session_id: String) {
         }
     };
 
-    let size = match file.metadata() {
-        Ok(m) => m.len(),
-        Err(e) => {
-            eprintln!("  ✗ Failed to get file size: {}", e);
-            return;
-        }
-    };
-
+    let size = file.metadata().unwrap().len();
     let reader = BufReader::new(file);
     let mut mp4_reader = match mp4::Mp4Reader::read_header(reader, size) {
         Ok(r) => r,
@@ -454,10 +572,8 @@ async fn stream_rtp_h264(state: Arc<RtspServerState>, session_id: String) {
     let mut timestamp: u32 = 0;
     let sample_count = mp4_reader.sample_count(track_id).unwrap_or(0);
 
-    println!("  → Streaming {} video samples", sample_count);
-
     for sample_id in 1..=sample_count {
-        // Check if session is still playing
+        // Check if still playing
         {
             let sessions = state.sessions.lock().await;
             if let Some(s) = sessions.get(&session_id) {
@@ -469,49 +585,150 @@ async fn stream_rtp_h264(state: Arc<RtspServerState>, session_id: String) {
             }
         }
 
-        // Read video sample
         let sample = match mp4_reader.read_sample(track_id, sample_id) {
             Ok(Some(s)) => s,
             Ok(None) => continue,
             Err(e) => {
-                eprintln!("  ✗ Error reading sample {}: {}", sample_id, e);
+                eprintln!("  ✗ Error reading video sample {}: {}", sample_id, e);
                 continue;
             }
         };
 
-        // Send NAL units as RTP packets
         if let Err(e) = send_h264_sample_as_rtp(
             &rtp_socket,
             &sample.bytes,
             &mut sequence_number,
             timestamp,
         ).await {
-            eprintln!("  ✗ Error sending RTP: {}", e);
+            eprintln!("  ✗ Error sending video RTP: {}", e);
             break;
         }
 
-        // Update timestamp based on sample duration
-        // Using 90kHz clock (standard for video RTP)
         let duration_90khz = (sample.duration as u64 * 90000 / video_info.timescale as u64) as u32;
         timestamp = timestamp.wrapping_add(duration_90khz);
 
-        // Rate limiting based on sample duration
         let duration_ms = (sample.duration as u64 * 1000 / video_info.timescale as u64) as u64;
         tokio::time::sleep(tokio::time::Duration::from_millis(duration_ms)).await;
     }
-
-    println!("  → RTP streaming ended for session: {}", session_id);
 }
 
-/// Send H.264 sample as RTP packets (RFC 6184 - Single NAL Unit mode)
+async fn stream_audio(state: Arc<RtspServerState>, session_id: String) {
+    // Get audio RTP socket
+    let rtp_socket = {
+        let sessions = state.sessions.lock().await;
+        match sessions.get(&session_id) {
+            Some(s) => match &s.audio_setup {
+                Some(setup) => setup.rtp_socket.clone(),
+                None => return,
+            },
+            None => return,
+        }
+    };
+
+    // Open MP4 and stream audio samples
+    let file = match StdFile::open(&state.file_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("  ✗ Failed to open file: {}", e);
+            return;
+        }
+    };
+
+    let size = file.metadata().unwrap().len();
+    let reader = BufReader::new(file);
+    let mut mp4_reader = match mp4::Mp4Reader::read_header(reader, size) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("  ✗ Failed to parse MP4: {}", e);
+            return;
+        }
+    };
+
+    let audio_info = state.audio_info.as_ref().unwrap();
+    let track_id = audio_info.track_id;
+
+    let mut sequence_number: u16 = 0;
+    let mut timestamp: u32 = 0;
+    let sample_count = mp4_reader.sample_count(track_id).unwrap_or(0);
+
+    for sample_id in 1..=sample_count {
+        // Check if still playing
+        {
+            let sessions = state.sessions.lock().await;
+            if let Some(s) = sessions.get(&session_id) {
+                if !s.is_playing {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let sample = match mp4_reader.read_sample(track_id, sample_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("  ✗ Error reading audio sample {}: {}", sample_id, e);
+                continue;
+            }
+        };
+
+        if let Err(e) = send_aac_sample_as_rtp(
+            &rtp_socket,
+            &sample.bytes,
+            sequence_number,
+            timestamp,
+        ).await {
+            eprintln!("  ✗ Error sending audio RTP: {}", e);
+            break;
+        }
+
+        sequence_number = sequence_number.wrapping_add(1);
+
+        // AAC uses sample rate as timestamp clock
+        let duration_ts = (sample.duration as u64 * audio_info.sample_rate as u64 / audio_info.timescale as u64) as u32;
+        timestamp = timestamp.wrapping_add(duration_ts);
+
+        let duration_ms = (sample.duration as u64 * 1000 / audio_info.timescale as u64) as u64;
+        tokio::time::sleep(tokio::time::Duration::from_millis(duration_ms)).await;
+    }
+}
+
+/// Send AAC audio sample as RTP packet (RFC 3640)
+async fn send_aac_sample_as_rtp(
+    socket: &UdpSocket,
+    sample_data: &[u8],
+    sequence: u16,
+    timestamp: u32,
+) -> Result<(), BoxError> {
+    // AAC-hbr: AU-headers-length (16 bits) + AU-header (16 bits) + AAC frame
+    let au_header_length: u16 = 16; // bits
+    let au_size = sample_data.len() as u16;
+
+    let mut payload = Vec::with_capacity(4 + sample_data.len());
+
+    // AU-headers-length (16 bits, in bits)
+    payload.extend_from_slice(&au_header_length.to_be_bytes());
+
+    // AU-header: AU-size (13 bits) + AU-Index (3 bits)
+    let au_header = (au_size << 3) | 0; // AU-Index = 0
+    payload.extend_from_slice(&au_header.to_be_bytes());
+
+    // AAC frame data
+    payload.extend_from_slice(sample_data);
+
+    let rtp_packet = create_rtp_packet(sequence, timestamp, &payload, true, 97);
+    socket.send(&rtp_packet).await?;
+
+    Ok(())
+}
+
 async fn send_h264_sample_as_rtp(
     socket: &UdpSocket,
     sample_data: &[u8],
     sequence_number: &mut u16,
     timestamp: u32,
 ) -> Result<(), BoxError> {
-    // Parse NAL units from sample data
-    // MP4 format uses length-prefixed NAL units (not Annex B start codes)
     let mut offset = 0;
 
     while offset < sample_data.len() {
@@ -519,7 +736,6 @@ async fn send_h264_sample_as_rtp(
             break;
         }
 
-        // Read NAL unit length (big-endian 4 bytes)
         let nal_length = u32::from_be_bytes([
             sample_data[offset],
             sample_data[offset + 1],
@@ -536,14 +752,11 @@ async fn send_h264_sample_as_rtp(
         let nal_unit = &sample_data[offset..offset + nal_length];
         offset += nal_length;
 
-        // Send NAL unit as RTP packet
         if nal_unit.len() <= 1400 {
-            // Single NAL unit packet
-            let rtp_packet = create_rtp_packet(*sequence_number, timestamp, nal_unit, true);
+            let rtp_packet = create_rtp_packet(*sequence_number, timestamp, nal_unit, true, 96);
             socket.send(&rtp_packet).await?;
             *sequence_number = sequence_number.wrapping_add(1);
         } else {
-            // Fragmentation Unit (FU-A) for large NAL units
             send_fragmented_nal(socket, nal_unit, sequence_number, timestamp).await?;
         }
     }
@@ -551,7 +764,6 @@ async fn send_h264_sample_as_rtp(
     Ok(())
 }
 
-/// Send large NAL unit using FU-A fragmentation (RFC 6184)
 async fn send_fragmented_nal(
     socket: &UdpSocket,
     nal_unit: &[u8],
@@ -562,7 +774,7 @@ async fn send_fragmented_nal(
     let nal_header = nal_unit[0];
     let nal_payload = &nal_unit[1..];
 
-    let fu_indicator = (nal_header & 0xE0) | 28; // FU-A type = 28
+    let fu_indicator = (nal_header & 0xE0) | 28;
     let nal_type = nal_header & 0x1F;
 
     let mut offset = 0;
@@ -572,24 +784,21 @@ async fn send_fragmented_nal(
         let chunk_size = std::cmp::min(MAX_PAYLOAD - 2, nal_payload.len() - offset);
         let is_last = offset + chunk_size >= nal_payload.len();
 
-        // FU header
         let mut fu_header = nal_type;
         if is_first {
-            fu_header |= 0x80; // Start bit
+            fu_header |= 0x80;
         }
         if is_last {
-            fu_header |= 0x40; // End bit
+            fu_header |= 0x40;
         }
 
-        // Create payload: FU indicator + FU header + data
         let mut payload = Vec::with_capacity(chunk_size + 2);
         payload.push(fu_indicator);
         payload.push(fu_header);
         payload.extend_from_slice(&nal_payload[offset..offset + chunk_size]);
 
-        // Send RTP packet
         let marker = is_last;
-        let rtp_packet = create_rtp_packet(*sequence_number, timestamp, &payload, marker);
+        let rtp_packet = create_rtp_packet(*sequence_number, timestamp, &payload, marker, 96);
         socket.send(&rtp_packet).await?;
 
         *sequence_number = sequence_number.wrapping_add(1);
@@ -600,15 +809,14 @@ async fn send_fragmented_nal(
     Ok(())
 }
 
-fn create_rtp_packet(sequence: u16, timestamp: u32, payload: &[u8], marker: bool) -> Vec<u8> {
+fn create_rtp_packet(sequence: u16, timestamp: u32, payload: &[u8], marker: bool, payload_type: u8) -> Vec<u8> {
     let mut packet = Vec::with_capacity(12 + payload.len());
 
-    // RTP Header (12 bytes)
     let byte1 = 0x80; // V=2, P=0, X=0, CC=0
-    let mut byte2 = 96;   // PT=96 (H.264 dynamic payload type)
+    let mut byte2 = payload_type;
 
     if marker {
-        byte2 |= 0x80; // Set marker bit
+        byte2 |= 0x80;
     }
 
     packet.push(byte1);
@@ -617,7 +825,6 @@ fn create_rtp_packet(sequence: u16, timestamp: u32, payload: &[u8], marker: bool
     packet.extend_from_slice(&timestamp.to_be_bytes());
     packet.extend_from_slice(&[0, 0, 0, 1]); // SSRC = 1
 
-    // Payload
     packet.extend_from_slice(payload);
 
     packet
@@ -636,7 +843,6 @@ fn extract_header<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn parse_client_ports(transport: &str) -> (u16, u16) {
-    // Parse "client_port=5000-5001" from Transport header
     if let Some(start) = transport.find("client_port=") {
         let ports_str = &transport[start + 12..];
         if let Some(end) = ports_str.find(';').or(Some(ports_str.len())) {
@@ -649,7 +855,7 @@ fn parse_client_ports(transport: &str) -> (u16, u16) {
             }
         }
     }
-    (5000, 5001) // Default ports
+    (5000, 5001)
 }
 
 fn generate_random_u32() -> u32 {
