@@ -114,6 +114,12 @@ pub async fn start_rtsp_server(
         cache_dir: Some(PathBuf::from("chunk_cache")), // Enable disk caching
     };
     let chunk_processor = ChunkProcessor::new(file_path.clone(), chunk_config).await?;
+
+    // Pre-chunk the file to disk cache
+    println!("═══════════════════════════════════════════════════════════");
+    chunk_processor.prechunk_file().await?;
+    println!("═══════════════════════════════════════════════════════════");
+
     let chunk_processor = Arc::new(chunk_processor);
 
     println!("═══════════════════════════════════════════════════════════");

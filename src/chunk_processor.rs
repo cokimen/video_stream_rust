@@ -119,7 +119,7 @@ impl ChunkProcessor {
         let data = if let Some(ref cache_dir) = self.config.cache_dir {
             match self.load_chunk_from_disk_cache(cache_dir, index).await {
                 Ok(cached_data) => {
-                    println!("  ✓ Loaded chunk {} from disk cache", index);
+                    // Loaded from cache
                     cached_data
                 }
                 Err(_) => {
@@ -128,8 +128,6 @@ impl ChunkProcessor {
                     // Save to disk cache for future use
                     if let Err(e) = self.save_chunk_to_disk_cache(cache_dir, index, &file_data).await {
                         eprintln!("  ✗ Failed to save chunk {} to disk cache: {}", index, e);
-                    } else {
-                        println!("  ✓ Saved chunk {} to disk cache", index);
                     }
                     file_data
                 }
@@ -317,6 +315,72 @@ impl ChunkProcessor {
         for index in start_index..end_index {
             self.load_chunk(index).await?;
         }
+
+        Ok(())
+    }
+
+    /// Pre-chunk the entire file to disk cache on startup
+    /// This creates all chunks and saves them to disk for faster subsequent access
+    pub async fn prechunk_file(&self) -> Result<(), BoxError> {
+        if self.config.cache_dir.is_none() {
+            println!("  ⚠ Disk caching disabled, skipping pre-chunking");
+            return Ok(());
+        }
+
+        let cache_dir = self.config.cache_dir.as_ref().unwrap();
+
+        // Check if chunks already exist
+        let first_chunk_path = self.get_chunk_cache_path(cache_dir, 0);
+        let last_chunk_path = self.get_chunk_cache_path(cache_dir, self.total_chunks - 1);
+
+        if tokio::fs::metadata(&first_chunk_path).await.is_ok() &&
+           tokio::fs::metadata(&last_chunk_path).await.is_ok() {
+            println!("  ✓ Chunks already exist in cache, skipping pre-chunking");
+            return Ok(());
+        }
+
+        println!("  → Pre-chunking file into {} chunks...", self.total_chunks);
+        println!("  → Chunk size: {} KB", self.config.chunk_size / 1024);
+        println!("  → Cache directory: {}", cache_dir.display());
+
+        let start_time = std::time::Instant::now();
+        let mut chunks_created = 0;
+
+        // Create chunks in batches to show progress
+        let batch_size = 10;
+        for batch_start in (0..self.total_chunks).step_by(batch_size) {
+            let batch_end = (batch_start + batch_size).min(self.total_chunks);
+
+            // Process batch in parallel
+            let mut tasks = Vec::new();
+            for index in batch_start..batch_end {
+                let processor = self.clone_ref();
+                let task = tokio::spawn(async move {
+                    processor.load_chunk(index).await
+                });
+                tasks.push(task);
+            }
+
+            // Wait for batch to complete
+            for task in tasks {
+                match task.await {
+                    Ok(Ok(_)) => chunks_created += 1,
+                    Ok(Err(e)) => eprintln!("  ✗ Error creating chunk: {}", e),
+                    Err(e) => eprintln!("  ✗ Task error: {}", e),
+                }
+            }
+
+            // Show progress
+            let progress = (chunks_created as f64 / self.total_chunks as f64) * 100.0;
+            println!("  → Progress: {}/{} chunks ({:.1}%)", chunks_created, self.total_chunks, progress);
+        }
+
+        let elapsed = start_time.elapsed();
+        println!("  ✓ Pre-chunking completed in {:.2}s", elapsed.as_secs_f64());
+        println!("  ✓ Created {} chunks ({:.2} MB total)",
+            chunks_created,
+            (self.file_size as f64) / 1_048_576.0
+        );
 
         Ok(())
     }
